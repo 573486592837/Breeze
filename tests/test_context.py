@@ -5,6 +5,8 @@ from typing import Any
 import pytest
 
 from breeze.runtime.context import (
+    POINTER_KEEP_CHARS,
+    POINTER_PREVIEW_CHARS,
     SPILL_TOOLS,
     ContextConfig,
     ContextManager,
@@ -150,6 +152,19 @@ def test_large_list_files_preview() -> None:
     assert "200 lines" in content
     assert "src/pkg/module_0.py" in content
     assert "truncated" in content
+
+
+def test_pointer_compression_skipped_when_not_shorter() -> None:
+    """刚好超过阈值的 grep 结果压缩后反而更长，应保留原文。"""
+    cm = ContextManager(ContextConfig(intra_turn_budget=100_000))
+    body = "\n".join(["src/a.py:1:match"] * 60)
+    assert POINTER_KEEP_CHARS < len(body) <= POINTER_PREVIEW_CHARS
+    messages = [_system(), _user("q"), *_round("c1", "grep", '{"pattern": "match"}', body)]
+
+    result = cm.build(messages)
+
+    content = next(m for m in result if m["role"] == "tool")["content"]
+    assert content == body
 
 
 def test_content_tools_kept_within_budget() -> None:
@@ -317,6 +332,47 @@ def test_plan_counts_toward_hard_budget() -> None:
     hard_cm = ContextManager(ContextConfig(intra_turn_budget=budget, hard_budget=budget))
     spilled = hard_cm.build(messages, plan=plan)
     assert next(m for m in spilled if m["role"] == "tool")["content"].startswith("[read_file compressed] a.py")
+
+
+def test_include_state_counts_toward_hard_budget() -> None:
+    """回合启动注入的状态索引也计入预算，不能让它把用量悄悄推出硬上限。"""
+    body = _code_lines(120)
+    state = _prior_state()
+    messages = [_system(), _user("继续"), *_round("c1", "read_file", '{"path": "a.py"}', body)]
+
+    probe = ContextManager(ContextConfig(intra_turn_budget=10**9, hard_budget=10**9))
+    base = probe.build_with_stats(messages)[1].total_tokens
+    state_tokens = probe.build_with_stats(messages, state=state, include_state=True)[1].state_tokens
+    assert state_tokens > 0
+    budget = base + state_tokens // 2
+
+    # 不注入状态时同一预算仍然容纳原文，说明降级确实来自状态计费。
+    plain = ContextManager(ContextConfig(intra_turn_budget=budget, hard_budget=budget))
+    kept = plain.build(messages)
+    assert next(m for m in kept if m["role"] == "tool")["content"] == body
+
+    soft = ContextManager(ContextConfig(intra_turn_budget=budget, hard_budget=10**9))
+    assert (
+        next(m for m in soft.build(messages, state=state, include_state=True) if m["role"] == "tool")["content"] == body
+    )
+
+    hard = ContextManager(ContextConfig(intra_turn_budget=budget, hard_budget=budget))
+    spilled = hard.build(messages, state=state, include_state=True)
+    assert next(m for m in spilled if m["role"] == "tool")["content"].startswith("[read_file compressed] a.py")
+
+
+def test_measure_uses_turn_start_state_rendering() -> None:
+    """状态块按注入时的 turn_start 口径计费，预算与实际提示词一致。"""
+    cm = ContextManager(ContextConfig())
+    state = _prior_state()
+    head = [_system(), _user("q")]
+
+    default = cm._measure(head, [], state)
+    turn_start = cm._measure(head, [], state, state_turn_start=True)
+
+    delta = _count_text_tokens(state.render(turn_start=True)) - _count_text_tokens(state.render())
+    assert delta != 0
+    assert turn_start - default == delta
 
 
 # ─── 状态块注入 ───

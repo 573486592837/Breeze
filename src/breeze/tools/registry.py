@@ -84,6 +84,36 @@ def _describe_type(value: Any) -> str:
     return type(value).__name__
 
 
+def _constraint_issue(key: str, value: Any, spec: dict[str, Any]) -> str | None:
+    """检查 enum、数值边界、长度与条目数约束；类型已在此之前校验。"""
+    enum = spec.get("enum")
+    if isinstance(enum, list) and value not in enum:
+        choices = ", ".join(repr(item) for item in enum)
+        return f"argument '{key}' must be one of {choices}, got {value!r}"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = spec.get("minimum")
+        maximum = spec.get("maximum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            return f"argument '{key}' must be >= {minimum}, got {value}"
+        if isinstance(maximum, (int, float)) and value > maximum:
+            return f"argument '{key}' must be <= {maximum}, got {value}"
+    if isinstance(value, str):
+        min_length = spec.get("minLength")
+        max_length = spec.get("maxLength")
+        if isinstance(min_length, int) and len(value) < min_length:
+            return f"argument '{key}' must be at least {min_length} characters"
+        if isinstance(max_length, int) and len(value) > max_length:
+            return f"argument '{key}' must be at most {max_length} characters"
+    if isinstance(value, list):
+        min_items = spec.get("minItems")
+        max_items = spec.get("maxItems")
+        if isinstance(min_items, int) and len(value) < min_items:
+            return f"argument '{key}' must have at least {min_items} items"
+        if isinstance(max_items, int) and len(value) > max_items:
+            return f"argument '{key}' must have at most {max_items} items"
+    return None
+
+
 def validate_arguments(name: str, arguments: dict[str, Any]) -> str | None:
     """按注册的 JSON Schema 检查参数。
 
@@ -124,6 +154,10 @@ def validate_arguments(name: str, arguments: dict[str, Any]) -> str | None:
             continue
         if not isinstance(value, allowed):
             issues.append(f"argument '{key}' must be {expected}, got {_describe_type(value)}")
+            continue
+        issue = _constraint_issue(key, value, spec)
+        if issue is not None:
+            issues.append(issue)
 
     if not issues:
         return None

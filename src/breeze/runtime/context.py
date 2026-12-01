@@ -102,6 +102,46 @@ def _count_text_tokens(text: str) -> int:
     return len(enc.encode(text, disallowed_special=()))
 
 
+class _TokenCounter:
+    """一次 build 内的 Token 计数缓存。
+
+    消息用 ``id()`` 作键：同一次构建中消息对象保持不变，指针替换会生成
+    新对象、自然重新计数。文本用内容作键，因为 ``_render_plan`` /
+    ``state.render`` 每次都会返回新字符串，但内容相同。
+
+    预算降级会反复测量同一个消息列表；没有这层缓存时，每一步都要把
+    全部消息重新 encode 一遍，长回合会退化成 O(n²)。
+    """
+
+    def __init__(self) -> None:
+        self._messages: dict[int, tuple[dict[str, Any], int]] = {}
+        self._texts: dict[str, int] = {}
+
+    def text(self, text: str) -> int:
+        """统计文本 Token，同一内容只编码一次。"""
+        if text not in self._texts:
+            self._texts[text] = _count_text_tokens(text)
+        return self._texts[text]
+
+    def message(self, msg: dict[str, Any]) -> int:
+        """统计单条消息 Token，同一对象只计算一次。"""
+        key = id(msg)
+        if key not in self._messages:
+            total = 4
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += self.text(content)
+            reasoning = msg.get("reasoning_content")
+            if isinstance(reasoning, str):
+                total += self.text(reasoning)
+            for tc in msg.get("tool_calls") or []:
+                func = tc.get("function", {}) if isinstance(tc, dict) else {}
+                total += self.text(str(func.get("arguments", ""))) + 10
+            # 保留消息本身，避免对象被回收后 id 复用导致命中的旧计数。
+            self._messages[key] = (msg, total)
+        return self._messages[key][1]
+
+
 def _fingerprint(message: dict[str, Any]) -> str:
     """计算一条消息的稳定指纹，用于判断相邻调用的前缀是否相同。"""
     payload = json.dumps(message, ensure_ascii=False, sort_keys=True, default=str)
@@ -349,6 +389,20 @@ def _render_pointer(tool: str, arguments: dict[str, Any], result: str) -> str:
     return _render_spill_pointer(tool, arguments, result)
 
 
+def _shorter_pointer(tool: str, arguments: dict[str, Any], result: str) -> str | None:
+    """返回降级后的指针；可定位工具的结果若不省空间则返回 None。
+
+    预览长度一度大于降级阈值，刚好超过阈值的 grep 结果会被“压缩”成
+    更长的指针，还会额外触发状态块注入。这里兜底避免负收益降级。
+    错误结果不参与该判断：降级会补上 ``[tool error]`` 头并截断正文，
+    即使略长也是有意保留的语义。
+    """
+    pointer = _render_pointer(tool, arguments, result)
+    if tool in POINTER_TOOLS and not _looks_like_error(result) and len(pointer) >= len(result):
+        return None
+    return pointer
+
+
 @dataclass
 class ContextConfig:
     """ContextManager 的配置。
@@ -560,21 +614,38 @@ class ContextManager:
             tool = id_to_name.get(tool_call_id, "")
             content = msg.get("content")
             if tool in POINTER_TOOLS and isinstance(content, str) and len(content) > POINTER_KEEP_CHARS:
-                new_msg = dict(msg)
-                new_msg["content"] = _render_pointer(tool, id_to_args.get(tool_call_id, {}), content)
-                demoted = True
-                converted.append(self._compact_tool_result(new_msg))
-            else:
-                converted.append(self._compact_tool_result(msg))
+                pointer = _shorter_pointer(tool, id_to_args.get(tool_call_id, {}), content)
+                if pointer is not None:
+                    new_msg = dict(msg)
+                    new_msg["content"] = pointer
+                    demoted = True
+                    converted.append(self._compact_tool_result(new_msg))
+                    continue
+            converted.append(self._compact_tool_result(msg))
 
         # 之前已降级的结果保持指针形态，即使本轮总量暂时低于预算也不再还原。
         demoted = self._apply_frozen_spills(converted, id_to_name, id_to_args) or demoted
+        counter = _TokenCounter()
 
         # 状态块只在发生降级时注入；未降级的回合里原始工具结果都还在，
         # 注入跨回合索引既占预算，又会把历史的读取计数误当成当前事实。
         soft_budget = self.config.intra_turn_budget
-        counted_state = state if demoted else None
-        if self._measure(head, converted, counted_state, archive, plan, snapshots, instructions) > soft_budget:
+        counted_state = state if (demoted or include_state) else None
+        state_turn_start = include_state and not demoted
+        if (
+            self._measure(
+                head,
+                converted,
+                counted_state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
+            > soft_budget
+        ):
             converted, spilled = self._spill(
                 head,
                 converted,
@@ -588,12 +659,28 @@ class ContextManager:
                 SPILL_TOOLS,
                 instructions=instructions,
                 target=int(soft_budget * SOFT_SPILL_TARGET_RATIO),
+                counter=counter,
+                state_turn_start=state_turn_start,
             )
             demoted = demoted or spilled
-            counted_state = state if demoted else None
+            counted_state = state if (demoted or include_state) else None
+            state_turn_start = include_state and not demoted
 
         hard_budget = self.config.hard_budget
-        if self._measure(head, converted, counted_state, archive, plan, snapshots, instructions) > hard_budget:
+        if (
+            self._measure(
+                head,
+                converted,
+                counted_state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
+            > hard_budget
+        ):
             protected = self._latest_read_ids(body)
             converted, spilled = self._spill(
                 head,
@@ -610,10 +697,26 @@ class ContextManager:
                 protect=protected,
                 min_chars=READ_SPILL_MIN_CHARS,
                 oldest_first=True,
+                counter=counter,
+                state_turn_start=state_turn_start,
             )
             demoted = demoted or spilled
-            counted_state = state if demoted else None
-        if self._measure(head, converted, counted_state, archive, plan, snapshots, instructions) > hard_budget:
+            counted_state = state if (demoted or include_state) else None
+            state_turn_start = include_state and not demoted
+        if (
+            self._measure(
+                head,
+                converted,
+                counted_state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
+            > hard_budget
+        ):
             converted, spilled = self._spill(
                 head,
                 converted,
@@ -627,8 +730,12 @@ class ContextManager:
                 READ_TOOLS,
                 instructions=instructions,
                 oldest_first=True,
+                counter=counter,
+                state_turn_start=state_turn_start,
             )
             demoted = demoted or spilled
+            counted_state = state if (demoted or include_state) else None
+            state_turn_start = include_state and not demoted
 
         # 同一路径的旧读取被降级后，若后面还有一份可见的读取，指针不应再要求
         # 模型重读整个范围——否则模型会追着旧指针反复读取。
@@ -644,6 +751,8 @@ class ContextManager:
             instructions,
             id_to_name,
             id_to_args,
+            counter=counter,
+            state_turn_start=state_turn_start,
         )
 
         # 批次头必须在降级之后加：否则 _shell_summary 会把 “[call 1/2 ...]”
@@ -696,7 +805,7 @@ class ContextManager:
         if result[-1]["role"] == "system":
             prompt = _CONTINUATION_PROMPT if turn_has_activity else _REPLY_PROMPT
             add({"role": "user", "content": prompt}, "continuation")
-        return result, self._stats(result, segments, demoted_read_ids)
+        return result, self._stats(result, segments, demoted_read_ids, counter)
 
     def _apply_frozen_spills(
         self,
@@ -730,8 +839,11 @@ class ContextManager:
             content = msg.get("content")
             if not isinstance(content, str) or content.startswith(f"[{tool} compressed]"):
                 continue
+            pointer = _shorter_pointer(tool, id_to_args.get(tc_id, {}), content)
+            if pointer is None:
+                continue
             new_msg = dict(msg)
-            new_msg["content"] = _render_pointer(tool, id_to_args.get(tc_id, {}), content)
+            new_msg["content"] = pointer
             converted[i] = self._compact_tool_result(new_msg)
             changed = True
         return changed
@@ -754,6 +866,8 @@ class ContextManager:
         min_chars: int = 0,
         oldest_first: bool = False,
         target: int | None = None,
+        counter: _TokenCounter | None = None,
+        state_turn_start: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         """预算溢出时把指定类别的工具结果降级为指针。
 
@@ -781,12 +895,28 @@ class ContextManager:
             oldest_first: True 时按消息顺序从旧到新降级，否则按结果大小降序。
             target: 降级目标 Token 数，None 时等于 budget。取小于 budget 的值
                 可一次腾出余量，减少后续步骤再次改写 body 的次数。
+            counter: 本次构建共用的 Token 计数缓存。
+            state_turn_start: 状态块按回合启动口径渲染计费。
 
         Returns:
             (新列表, 是否发生降级)。
         """
+        counter = counter or _TokenCounter()
         out = list(converted)
-        if self._measure(head, out, state, archive, plan, snapshots, instructions) <= budget:
+        if (
+            self._measure(
+                head,
+                out,
+                state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
+            <= budget
+        ):
             return out, False
         limit = min(budget, max(1, target)) if target is not None else budget
 
@@ -811,16 +941,30 @@ class ContextManager:
 
         changed = False
         for _, i in candidates:
-            if self._measure(head, out, state, archive, plan, snapshots, instructions) <= limit:
+            if (
+                self._measure(
+                    head,
+                    out,
+                    state,
+                    archive,
+                    plan,
+                    snapshots,
+                    instructions,
+                    counter=counter,
+                    state_turn_start=state_turn_start,
+                )
+                <= limit
+            ):
                 break
             msg = out[i]
             tool = id_to_name.get(msg.get("tool_call_id", ""), "")
-            new_msg = dict(msg)
-            new_msg["content"] = _render_pointer(
-                tool, id_to_args.get(msg.get("tool_call_id", ""), {}), msg.get("content", "")
-            )
-            out[i] = new_msg
             tc_id = str(msg.get("tool_call_id", ""))
+            pointer = _shorter_pointer(tool, id_to_args.get(tc_id, {}), msg.get("content", ""))
+            if pointer is None:
+                continue
+            new_msg = dict(msg)
+            new_msg["content"] = pointer
+            out[i] = new_msg
             if tc_id:
                 self._spilled_ids.add(tc_id)
             changed = True
@@ -837,6 +981,8 @@ class ContextManager:
         instructions: str | None,
         id_to_name: dict[str, str],
         id_to_args: dict[str, dict[str, Any]],
+        counter: _TokenCounter | None = None,
+        state_turn_start: bool = False,
     ) -> str:
         """用量过半后告诉模型当前消息预算与仍可见的 read_file 工作集。
 
@@ -847,7 +993,18 @@ class ContextManager:
         hard = self.config.hard_budget
         if hard <= 0:
             return ""
-        used = self._measure(head, body, state, archive, plan, snapshots, instructions)
+        counter = counter or _TokenCounter()
+        used = self._measure(
+            head,
+            body,
+            state,
+            archive,
+            plan,
+            snapshots,
+            instructions,
+            counter=counter,
+            state_turn_start=state_turn_start,
+        )
         # 余量充足时这段提示对决策没有帮助；只在过半后注入，顺带让小回合
         # 不以 system 结尾，也就不会补出多余的收尾消息。
         if used * 2 <= hard:
@@ -867,10 +1024,10 @@ class ContextManager:
             if not isinstance(content, str):
                 continue
             reads += 1
-            if content.startswith("["):
+            if content.startswith("[") or _looks_like_error(content):
                 continue
             visible += 1
-            read_tokens += _count_text_tokens(content)
+            read_tokens += counter.text(content)
             path = id_to_args.get(tc_id, {}).get("path")
             if isinstance(path, str) and path and path not in paths:
                 paths.append(path)
@@ -1083,22 +1240,26 @@ class ContextManager:
         plan: str | None = None,
         snapshots: str | None = None,
         instructions: str | None = None,
+        *,
+        counter: _TokenCounter | None = None,
+        state_turn_start: bool = False,
     ) -> int:
         """估算 head+instructions+plan+archive+snapshot(+状态块)+body 的 Token 总量。"""
-        total = self._count_messages(head) + self._count_messages(body)
+        counter = counter or _TokenCounter()
+        total = sum(counter.message(msg) for msg in head) + sum(counter.message(msg) for msg in body)
         if instructions:
-            total += _count_text_tokens(instructions) + 10
+            total += counter.text(instructions) + 10
         plan_block = _render_plan(plan)
         if plan_block:
-            total += _count_text_tokens(plan_block) + 10
+            total += counter.text(plan_block) + 10
         if archive:
-            total += _count_text_tokens(archive) + 10
+            total += counter.text(archive) + 10
         if snapshots:
-            total += _count_text_tokens(snapshots) + 10
+            total += counter.text(snapshots) + 10
         if state is not None:
-            block = state.render()
+            block = state.render(turn_start=state_turn_start)
             if block:
-                total += _count_text_tokens(block) + 10
+                total += counter.text(block) + 10
         return total
 
     def _stats(
@@ -1106,9 +1267,11 @@ class ContextManager:
         messages: list[dict[str, Any]],
         segments: dict[str, list[int]],
         demoted_read_ids: frozenset[str] = frozenset(),
+        counter: _TokenCounter | None = None,
     ) -> PromptStats:
         """统计本次消息组成，并与上一次 build 比较可复用前缀。"""
-        counts = [self._count_message(msg) for msg in messages]
+        counter = counter or _TokenCounter()
+        counts = [counter.message(msg) for msg in messages]
 
         def segment_tokens(kind: str) -> int:
             return sum(counts[i] for i in segments.get(kind, ()))
@@ -1137,26 +1300,6 @@ class ContextManager:
             cacheable_prefix_tokens=reusable,
             demoted_read_ids=demoted_read_ids,
         )
-
-    @staticmethod
-    def _count_message(msg: dict[str, Any]) -> int:
-        """统计单条消息的 Token（内容+工具调用参数+结构开销）。"""
-        total = 4
-        content = msg.get("content")
-        if isinstance(content, str):
-            total += _count_text_tokens(content)
-        reasoning = msg.get("reasoning_content")
-        if isinstance(reasoning, str):
-            total += _count_text_tokens(reasoning)
-        for tc in msg.get("tool_calls") or []:
-            func = tc.get("function", {}) if isinstance(tc, dict) else {}
-            total += _count_text_tokens(str(func.get("arguments", ""))) + 10
-        return total
-
-    @classmethod
-    def _count_messages(cls, messages: list[dict[str, Any]]) -> int:
-        """统计消息列表 Token（内容+工具调用参数+每条结构开销）。"""
-        return sum(cls._count_message(msg) for msg in messages)
 
     def _compact_tool_result(self, msg: dict[str, Any]) -> dict[str, Any]:
         """兜底：单条 tool 消息超过字节上限时保留头尾。

@@ -26,9 +26,9 @@ from breeze.tools.registry import ToolArgumentError
 _EDIT_TOOLS = frozenset({"apply_patch", "create_file", "delete_path", "git_restore"})
 _WRITE_TOOLS = frozenset({"apply_patch", "create_file", "delete_path"})
 
-# 一次成功读取的覆盖信息：路径、文件版本、起始行、结束行、结果是否完整。
-# 行号为 None 表示未指定；完整读取以 1..∞ 参与覆盖判断。
-_ReadMeta = tuple[str, int, int | None, int | None, bool]
+# 一次成功读取的覆盖信息：路径、文件版本、起始行、结束行、结果是否完整、
+# 请求的 max_bytes。行号为 None 表示未指定；完整读取以 1..∞ 参与覆盖判断。
+_ReadMeta = tuple[str, int, int | None, int | None, bool, int]
 # 同一路径的读取在副本仍可见时连续被抑制到第 3 次，说明模型没有在使用上下文，
 # 继续循环只会空耗步数；直接结束本回合并报告未完成。
 _MAX_DUPLICATE_READ_SUPPRESSIONS = 3
@@ -325,6 +325,17 @@ def _shell_limits(arguments: dict[str, Any]) -> dict[str, Any]:
     return limits
 
 
+def _read_max_bytes(arguments: dict[str, Any]) -> int:
+    """返回 read_file 请求的字节预算；缺省或非法时使用默认预算。"""
+    value = arguments.get("max_bytes")
+    if value is None:
+        return settings.context_tool_result_max_bytes
+    try:
+        return max(1, int(value))
+    except (TypeError, ValueError):
+        return settings.context_tool_result_max_bytes
+
+
 _EDIT_LIMIT_RULE = "8. 单次任务中的 apply_patch 调用次数有限（默认 5 次）。\n   超过后会被拒绝，此时应报告失败或回滚。"
 
 _TEST_RULE_PY = (
@@ -338,13 +349,16 @@ _TEST_RULE_NO_PY = (
 )
 _TEST_RULE_9_PY = (
     "9. 修复类任务在最后一次编辑后，必须重新运行此前失败的测试确认通过。\n"
-    "   全量测试用 run_tests（省略 pattern），超时不等于通过；确需特殊 pytest\n"
-    "   参数时再用 run_shell 的 python -m pytest。任务要求全量测试通过时，"
+    "   全量测试用 run_tests（省略 pattern），超时不等于通过；特殊 pytest 参数\n"
+    "   改用 run_shell 的 python -m pytest。任务要求全量测试通过时，最后一条\n"
+    "   测试命令必须退出码为 0；仍有失败就继续修复，或在答案中明确报告\n"
+    '   "未完成及原因"，不得以"与本次任务无关"为由跳过。'
 )
 _TEST_RULE_9_NO_PY = (
     "9. 修复类任务在最后一次编辑后，必须重新运行此前失败的测试确认通过。\n"
-    "   全量测试使用项目自带的测试命令（JS 项目用 node --test）；超时不等于通过。"
-    "任务要求全量测试通过时，"
+    "   全量测试使用项目自带的测试命令（JS 项目用 node --test）；超时不等于通过。\n"
+    "   任务要求全量测试通过时，最后一条测试命令必须退出码为 0；仍有失败就继续\n"
+    '   修复，或在答案中明确报告 "未完成及原因"，不得以"与本次任务无关"为由跳过。'
 )
 
 
@@ -409,6 +423,10 @@ def default_system_prompt(
     limit = settings.agent_max_edit_failures if max_edit_failures is None else max_edit_failures
     if read_only:
         base = DEFAULT_SYSTEM_PROMPT.split("\n编辑代码时：", 1)[0].rstrip()
+        base = base.replace(
+            "你可以使用工具查看文件、搜索代码、运行命令、修改代码。",
+            "你可以使用工具查看文件、搜索代码；本任务只读，不能运行命令或修改文件。",
+        )
         prompt = f"{base}\n\n{_READ_ONLY_RULE}\n"
     else:
         prompt = _adapt_shell_rule(_adapt_git_rules(DEFAULT_SYSTEM_PROMPT, caps), mode)
@@ -956,6 +974,7 @@ class Agent:
                             arguments.get("start_line"),
                             arguments.get("end_line"),
                             "truncated to " not in result_text and "[line truncated:" not in result_text,
+                            _read_max_bytes(arguments),
                         )
                 if _is_verification_call(tc.name, tc.arguments_json):
                     if _verification_ran(result or ""):
@@ -1515,19 +1534,24 @@ class Agent:
         meta: dict[str, _ReadMeta],
         demoted: frozenset[str],
     ) -> tuple[str, str] | None:
-        """返回覆盖本次读取范围且仍可见的旧读取 (描述, tool_call_id)；没有则返回 None。"""
+        """返回覆盖本次读取范围且仍可见的旧读取 (描述, tool_call_id)；没有则返回 None。
+
+        整文件读取被截断时，只有新请求的字节预算不超过旧读取时才视为覆盖；
+        模型提高 max_bytes 重读同一文件是有意义的，不能被当成重复读取抑制。
+        """
         path = arguments.get("path")
         if not isinstance(path, str):
             return None
         start = arguments.get("start_line")
         end = arguments.get("end_line")
         full = start is None and end is None
+        requested_bytes = _read_max_bytes(arguments)
 
-        for call_id, (prev_path, prev_version, prev_start, prev_end, complete) in meta.items():
+        for call_id, (prev_path, prev_version, prev_start, prev_end, complete, prev_bytes) in meta.items():
             if prev_path != path or prev_version != version or call_id in demoted:
                 continue
             if prev_start is None and prev_end is None:
-                if full or complete:
+                if complete or (full and requested_bytes <= prev_bytes):
                     return ("the full file", call_id)
                 continue
             if full:

@@ -186,6 +186,61 @@ def test_execute_rejects_bool_for_integer() -> None:
         registry.execute("_test_double", {"value": True})
 
 
+def test_execute_rejects_enum_value_outside_schema() -> None:
+    """enum 约束由注册层执行，未知取值按参数错误返回。"""
+    registry.register(
+        name="_test_mode",
+        description="Echo a mode.",
+        parameters={
+            "type": "object",
+            "properties": {"mode": {"type": "string", "enum": ["fast", "slow"]}},
+            "required": ["mode"],
+        },
+    )(lambda mode: mode)
+
+    assert registry.execute("_test_mode", {"mode": "fast"}) == "fast"
+    with pytest.raises(registry.ToolArgumentError, match="must be one of"):
+        registry.execute("_test_mode", {"mode": "medium"})
+
+
+def test_execute_rejects_out_of_range_numbers() -> None:
+    """minimum / maximum 约束在调用函数前拒绝越界值。"""
+    registry.register(
+        name="_test_count",
+        description="Echo a count.",
+        parameters={
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 5}},
+            "required": ["count"],
+        },
+    )(lambda count: str(count))
+
+    assert registry.execute("_test_count", {"count": 3}) == "3"
+    with pytest.raises(registry.ToolArgumentError, match=">= 1"):
+        registry.execute("_test_count", {"count": 0})
+    with pytest.raises(registry.ToolArgumentError, match="<= 5"):
+        registry.execute("_test_count", {"count": 9})
+
+
+def test_execute_rejects_array_size_outside_schema() -> None:
+    """minItems / maxItems 约束在调用函数前拒绝。"""
+    registry.register(
+        name="_test_items",
+        description="Count items.",
+        parameters={
+            "type": "object",
+            "properties": {"items": {"type": "array", "minItems": 1, "maxItems": 2}},
+            "required": ["items"],
+        },
+    )(lambda items: str(len(items)))
+
+    assert registry.execute("_test_items", {"items": [1]}) == "1"
+    with pytest.raises(registry.ToolArgumentError, match="at least 1 items"):
+        registry.execute("_test_items", {"items": []})
+    with pytest.raises(registry.ToolArgumentError, match="at most 2 items"):
+        registry.execute("_test_items", {"items": [1, 2, 3]})
+
+
 def test_schemas_returns_new_list() -> None:
     """schemas 每次返回新的列表对象，避免外部修改影响内部状态。"""
     first = registry.schemas()

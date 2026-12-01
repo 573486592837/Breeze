@@ -403,6 +403,29 @@ def test_default_system_prompt_adapts_git_rules() -> None:
     assert "当前目录不是 git 工作区" in prompt
 
 
+def test_prompt_adaptation_rules_match_base_prompt() -> None:
+    """改写常量必须逐字出现在默认提示词中，否则适配会静默失效。"""
+    from breeze.runtime.agent import (
+        _EDIT_LIMIT_RULE,
+        _GIT_DIFF_RULE,
+        _GIT_RESTORE_RULE,
+        _SHELL_RULE_STRICT,
+        _TEST_RULE_9_PY,
+        _TEST_RULE_PY,
+        DEFAULT_SYSTEM_PROMPT,
+    )
+
+    for rule in (
+        _GIT_DIFF_RULE,
+        _GIT_RESTORE_RULE,
+        _SHELL_RULE_STRICT,
+        _EDIT_LIMIT_RULE,
+        _TEST_RULE_PY,
+        _TEST_RULE_9_PY,
+    ):
+        assert rule in DEFAULT_SYSTEM_PROMPT
+
+
 def test_default_system_prompt_marks_run_tests_unavailable() -> None:
     """非 Python 项目应改写依赖 run_tests 的规则。"""
     from breeze.runtime.agent import default_system_prompt
@@ -2133,6 +2156,66 @@ def test_truncated_full_read_does_not_cover_range(trace: RunTrace, monkeypatch: 
     assert executed == [None, 800]
 
 
+def test_truncated_read_retry_with_larger_max_bytes_is_allowed(
+    trace: RunTrace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """提高 max_bytes 重读同一文件应真正执行，而不是被当成重复读取。"""
+    from breeze.tools import registry
+
+    executed: list[object] = []
+
+    def fake_execute(name, arguments):
+        if name == "read_file":
+            executed.append(arguments.get("max_bytes"))
+            if int(arguments.get("max_bytes") or 0) < 200:
+                return "1 | head\n... (truncated to 100 bytes; file has 1000 lines total)"
+            return "1 | head\n2 | tail\n--- (file has 2 lines total) ---"
+        return "ok"
+
+    monkeypatch.setattr(registry, "execute", fake_execute)
+
+    llm = FakeLLMClient(
+        [
+            _tool_call("read_file", {"path": "big.py", "max_bytes": 100}, call_id="r1"),
+            _tool_call("read_file", {"path": "big.py", "max_bytes": 200}, call_id="r2"),
+            _text("done"),
+        ]
+    )
+    agent = Agent(llm=llm, trace=trace, max_steps=6)
+
+    assert agent.run("go") == "done"
+    assert executed == [100, 200]
+
+
+def test_truncated_read_covered_by_larger_prior_budget(trace: RunTrace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧读取预算更大且仍可见时，等价或更小的重读仍应抑制。"""
+    from breeze.tools import registry
+
+    executed: list[object] = []
+
+    def fake_execute(name, arguments):
+        if name == "read_file":
+            executed.append(arguments.get("max_bytes"))
+            return "1 | head\n... (truncated to 200 bytes; file has 1000 lines total)"
+        return "ok"
+
+    monkeypatch.setattr(registry, "execute", fake_execute)
+
+    llm = FakeLLMClient(
+        [
+            _tool_call("read_file", {"path": "big.py", "max_bytes": 200}, call_id="r1"),
+            _tool_call("read_file", {"path": "big.py", "max_bytes": 150}, call_id="r2"),
+            _text("done"),
+        ]
+    )
+    agent = Agent(llm=llm, trace=trace, max_steps=6)
+
+    assert agent.run("go") == "done"
+    assert executed == [200]
+    tool_messages = [m["content"] for m in agent.messages if m.get("role") == "tool"]
+    assert "already covered by a visible earlier read (the full file)" in tool_messages[-1]
+
+
 def test_duplicate_read_allowed_when_previous_copy_compressed(trace: RunTrace, monkeypatch: pytest.MonkeyPatch) -> None:
     """旧副本已被 hard limit 压成指针时，允许再读一次，但仍只放行一次。"""
     from breeze.runtime.context import ContextConfig, ContextManager
@@ -2587,6 +2670,8 @@ def test_read_only_prompt_drops_edit_section() -> None:
     assert "只读侧任务规则" in prompt
     assert "list_files / read_file / grep" in prompt
     assert "run_shell" not in prompt.split("只读侧任务规则")[0]
+    assert "运行命令、修改代码" not in prompt
+    assert "只读，不能运行命令或修改文件" in prompt
 
 
 def test_inherit_context_copies_main_context_and_stays_isolated(trace: RunTrace) -> None:

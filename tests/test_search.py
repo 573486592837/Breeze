@@ -375,17 +375,12 @@ def test_grep_context_counts_matches_not_context_lines(
     assert "src/a.py:5:" not in out
 
 
-def test_grep_context_is_clamped(sample: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """context 超过上限时按 5 处理，而不是报错。"""
+def test_grep_context_above_schema_maximum_is_rejected(sample: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """context 超出 0-5 时按参数错误拒绝，而不是静默截断。"""
     monkeypatch.setattr("breeze.tools.search.shutil.which", lambda _name: None)
 
-    out = registry.execute(
-        "grep",
-        {"pattern": "def foo", "path": "src/a.py", "context": 99},
-    )
-
-    assert "src/a.py:1:def foo():" in out
-    assert "src/a.py-5-    return foo()" in out
+    with pytest.raises(ValueError, match="context"):
+        registry.execute("grep", {"pattern": "def foo", "path": "src/a.py", "context": 99})
 
 
 def test_grep_rg_context_formatting(sample: Path, monkeypatch: pytest.MonkeyPatch) -> None:
