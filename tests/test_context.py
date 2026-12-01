@@ -361,6 +361,20 @@ def test_include_state_counts_toward_hard_budget() -> None:
     assert next(m for m in spilled if m["role"] == "tool")["content"].startswith("[read_file compressed] a.py")
 
 
+def test_measure_uses_turn_start_state_rendering() -> None:
+    """状态块按注入时的 turn_start 口径计费，预算与实际提示词一致。"""
+    cm = ContextManager(ContextConfig())
+    state = _prior_state()
+    head = [_system(), _user("q")]
+
+    default = cm._measure(head, [], state)
+    turn_start = cm._measure(head, [], state, state_turn_start=True)
+
+    delta = _count_text_tokens(state.render(turn_start=True)) - _count_text_tokens(state.render())
+    assert delta != 0
+    assert turn_start - default == delta
+
+
 # ─── 状态块注入 ───
 
 

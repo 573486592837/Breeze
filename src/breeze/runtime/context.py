@@ -631,8 +631,19 @@ class ContextManager:
         # 注入跨回合索引既占预算，又会把历史的读取计数误当成当前事实。
         soft_budget = self.config.intra_turn_budget
         counted_state = state if (demoted or include_state) else None
+        state_turn_start = include_state and not demoted
         if (
-            self._measure(head, converted, counted_state, archive, plan, snapshots, instructions, counter=counter)
+            self._measure(
+                head,
+                converted,
+                counted_state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
             > soft_budget
         ):
             converted, spilled = self._spill(
@@ -649,13 +660,25 @@ class ContextManager:
                 instructions=instructions,
                 target=int(soft_budget * SOFT_SPILL_TARGET_RATIO),
                 counter=counter,
+                state_turn_start=state_turn_start,
             )
             demoted = demoted or spilled
             counted_state = state if (demoted or include_state) else None
+            state_turn_start = include_state and not demoted
 
         hard_budget = self.config.hard_budget
         if (
-            self._measure(head, converted, counted_state, archive, plan, snapshots, instructions, counter=counter)
+            self._measure(
+                head,
+                converted,
+                counted_state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
             > hard_budget
         ):
             protected = self._latest_read_ids(body)
@@ -675,11 +698,23 @@ class ContextManager:
                 min_chars=READ_SPILL_MIN_CHARS,
                 oldest_first=True,
                 counter=counter,
+                state_turn_start=state_turn_start,
             )
             demoted = demoted or spilled
             counted_state = state if (demoted or include_state) else None
+            state_turn_start = include_state and not demoted
         if (
-            self._measure(head, converted, counted_state, archive, plan, snapshots, instructions, counter=counter)
+            self._measure(
+                head,
+                converted,
+                counted_state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
             > hard_budget
         ):
             converted, spilled = self._spill(
@@ -696,9 +731,11 @@ class ContextManager:
                 instructions=instructions,
                 oldest_first=True,
                 counter=counter,
+                state_turn_start=state_turn_start,
             )
             demoted = demoted or spilled
             counted_state = state if (demoted or include_state) else None
+            state_turn_start = include_state and not demoted
 
         # 同一路径的旧读取被降级后，若后面还有一份可见的读取，指针不应再要求
         # 模型重读整个范围——否则模型会追着旧指针反复读取。
@@ -715,6 +752,7 @@ class ContextManager:
             id_to_name,
             id_to_args,
             counter=counter,
+            state_turn_start=state_turn_start,
         )
 
         # 批次头必须在降级之后加：否则 _shell_summary 会把 “[call 1/2 ...]”
@@ -829,6 +867,7 @@ class ContextManager:
         oldest_first: bool = False,
         target: int | None = None,
         counter: _TokenCounter | None = None,
+        state_turn_start: bool = False,
     ) -> tuple[list[dict[str, Any]], bool]:
         """预算溢出时把指定类别的工具结果降级为指针。
 
@@ -857,13 +896,27 @@ class ContextManager:
             target: 降级目标 Token 数，None 时等于 budget。取小于 budget 的值
                 可一次腾出余量，减少后续步骤再次改写 body 的次数。
             counter: 本次构建共用的 Token 计数缓存。
+            state_turn_start: 状态块按回合启动口径渲染计费。
 
         Returns:
             (新列表, 是否发生降级)。
         """
         counter = counter or _TokenCounter()
         out = list(converted)
-        if self._measure(head, out, state, archive, plan, snapshots, instructions, counter=counter) <= budget:
+        if (
+            self._measure(
+                head,
+                out,
+                state,
+                archive,
+                plan,
+                snapshots,
+                instructions,
+                counter=counter,
+                state_turn_start=state_turn_start,
+            )
+            <= budget
+        ):
             return out, False
         limit = min(budget, max(1, target)) if target is not None else budget
 
@@ -888,7 +941,20 @@ class ContextManager:
 
         changed = False
         for _, i in candidates:
-            if self._measure(head, out, state, archive, plan, snapshots, instructions, counter=counter) <= limit:
+            if (
+                self._measure(
+                    head,
+                    out,
+                    state,
+                    archive,
+                    plan,
+                    snapshots,
+                    instructions,
+                    counter=counter,
+                    state_turn_start=state_turn_start,
+                )
+                <= limit
+            ):
                 break
             msg = out[i]
             tool = id_to_name.get(msg.get("tool_call_id", ""), "")
@@ -916,6 +982,7 @@ class ContextManager:
         id_to_name: dict[str, str],
         id_to_args: dict[str, dict[str, Any]],
         counter: _TokenCounter | None = None,
+        state_turn_start: bool = False,
     ) -> str:
         """用量过半后告诉模型当前消息预算与仍可见的 read_file 工作集。
 
@@ -927,7 +994,17 @@ class ContextManager:
         if hard <= 0:
             return ""
         counter = counter or _TokenCounter()
-        used = self._measure(head, body, state, archive, plan, snapshots, instructions, counter=counter)
+        used = self._measure(
+            head,
+            body,
+            state,
+            archive,
+            plan,
+            snapshots,
+            instructions,
+            counter=counter,
+            state_turn_start=state_turn_start,
+        )
         # 余量充足时这段提示对决策没有帮助；只在过半后注入，顺带让小回合
         # 不以 system 结尾，也就不会补出多余的收尾消息。
         if used * 2 <= hard:
@@ -1165,6 +1242,7 @@ class ContextManager:
         instructions: str | None = None,
         *,
         counter: _TokenCounter | None = None,
+        state_turn_start: bool = False,
     ) -> int:
         """估算 head+instructions+plan+archive+snapshot(+状态块)+body 的 Token 总量。"""
         counter = counter or _TokenCounter()
@@ -1179,7 +1257,7 @@ class ContextManager:
         if snapshots:
             total += counter.text(snapshots) + 10
         if state is not None:
-            block = state.render()
+            block = state.render(turn_start=state_turn_start)
             if block:
                 total += counter.text(block) + 10
         return total

@@ -2670,6 +2670,8 @@ def test_read_only_prompt_drops_edit_section() -> None:
     assert "只读侧任务规则" in prompt
     assert "list_files / read_file / grep" in prompt
     assert "run_shell" not in prompt.split("只读侧任务规则")[0]
+    assert "运行命令、修改代码" not in prompt
+    assert "只读，不能运行命令或修改文件" in prompt
 
 
 def test_inherit_context_copies_main_context_and_stays_isolated(trace: RunTrace) -> None:

@@ -1456,9 +1456,10 @@ v1.9.0 之后的一批改进：`src/breeze` 整理为子包；`ask_user` 支持�
 合并后全量 843 passed / 2 skipped，`ruff check` 与 `ruff format --check`
 全绿；`breeze.__version__` 与 packaging 测试同步到 1.10.0。
 
-## 运行时计量与读取覆盖修复 (未发布)
+## 运行时计量、读取覆盖与参数校验修复 (未发布)
 
-核心运行时代码审查后的修复批次，不改变 CLI 与提示词语义。
+核心运行时代码审查后的修复批次，不改变 CLI 与提示词语义（`grep` 越界
+`context` 由静默截断改为参数错误）。
 
 ### Token 计量缓存
 
@@ -1472,13 +1473,26 @@ tiktoken 编码，长会话的预算判断呈 O(n²) 增长。现在构建内共
 
 回合启动注入的状态索引（`include_state=True`）此前未计入软/硬预算，
 状态块本身可能把用量推过硬上限却不触发降级。现在无降级时也按
-`demoted or include_state` 计入状态块，三处预算阶段保持一致。
+`demoted or include_state` 计入状态块，三处预算阶段保持一致；计量按
+注入时的 `turn_start` 口径渲染，与实际提示词文本一致。
 
 ### 提示词规则适配修复
 
 非 Python 项目的规则 9 改写常量与默认提示词原文存在措辞漂移，导致
 `run_tests` 的替代说明从未生效。现已逐字对齐，并新增守护测试，断言
 所有改写常量（git、shell、编辑上限、测试规则）都能在默认提示词中找到。
+
+只读侧任务的提示词开头不再声称可以“运行命令、修改代码”，改为只读
+与可用的读取/检索工具说明，与只读规则保持一致。
+
+### 工具参数 schema 约束
+
+`registry.validate_arguments` 原来只检查必填、未知参数与类型，schema 中的
+取值约束只靠各工具自行处理。现在入口统一校验 `enum`、
+`minimum`/`maximum`、`minItems`/`maxItems`、`minLength`/`maxLength`，
+越界参数以 `ToolArgumentError` 返回，Agent 按参数错误处理，不计入写操作
+失败次数。`grep` 的 `context` 超出 0–5 从静默截断改为明确报错；工具函数
+内部的边界处理仍保留，供直接调用兜底。
 
 ### 读取覆盖与指针降级
 
@@ -1492,4 +1506,4 @@ tiktoken 编码，长会话的预算判断呈 O(n²) 增长。现在构建内共
 
 ### 验证
 
-全量 848 passed / 2 skipped，`ruff check` 与 `ruff format --check` 全绿。
+全量 852 passed / 2 skipped，`ruff check` 与 `ruff format --check` 全绿。

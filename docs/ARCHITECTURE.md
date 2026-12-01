@@ -395,9 +395,12 @@ flowchart TD
     O --> Q[写工具：成功清零 / 失败 +1<br/>参数错误不加；编辑工具成功：edits_this_turn +1]
 ```
 
-参数校验在 `registry.execute` 入口完成：必填项缺失、未知参数、类型不符会抛
-`ToolArgumentError`，Agent 转成带 `Expected:` 列表的错误结果，并明确写工具没有
-写入目标文件。这样模型能直接修正参数，而不是面对一句 `TypeError` 再盲目重试。
+参数校验在 `registry.execute` 入口完成：必填项缺失、未知参数、类型不符，
+以及 schema 中的 `enum`、`minimum`/`maximum`、`minItems`/`maxItems`、
+`minLength`/`maxLength` 约束都会抛 `ToolArgumentError`；Agent 转成带
+`Expected:` 列表的错误结果，并明确写工具没有写入目标文件。这样模型能直接
+修正参数，而不是面对一句 `TypeError` 再盲目重试，也避免越界值被工具静默
+截断后产生与模型预期不一致的结果。
 
 `ask_user` 与 `run_shell` 一样由 Agent 在执行前拦截：CLI 注入回调时，一次
 调用把 1–5 个问题连同候选交给终端，先完整展示再逐题读取答案，回答按顺序

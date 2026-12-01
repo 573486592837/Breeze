@@ -423,6 +423,10 @@ def default_system_prompt(
     limit = settings.agent_max_edit_failures if max_edit_failures is None else max_edit_failures
     if read_only:
         base = DEFAULT_SYSTEM_PROMPT.split("\n编辑代码时：", 1)[0].rstrip()
+        base = base.replace(
+            "你可以使用工具查看文件、搜索代码、运行命令、修改代码。",
+            "你可以使用工具查看文件、搜索代码；本任务只读，不能运行命令或修改文件。",
+        )
         prompt = f"{base}\n\n{_READ_ONLY_RULE}\n"
     else:
         prompt = _adapt_shell_rule(_adapt_git_rules(DEFAULT_SYSTEM_PROMPT, caps), mode)
